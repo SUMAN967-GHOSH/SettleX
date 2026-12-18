@@ -11,7 +11,7 @@ jest.mock("@/lib/stellar/soroban", () => ({
 }));
 
 jest.mock("@/lib/freighter", () => ({
-  signXDR: jest.fn().mockResolvedValue("mock-signed-xdr"),
+  signXDR: jest.fn(async (transactionXdr: string) => transactionXdr),
 }));
 
 jest.mock("@/lib/observability/logger", () => ({
@@ -20,24 +20,52 @@ jest.mock("@/lib/observability/logger", () => ({
 }));
 
 jest.mock("@/lib/utils/constants", () => ({
-  CONTRACT_ID: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  ...jest.requireActual("@/lib/utils/constants"),
+  CONTRACT_ID: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
   NETWORK_PASSPHRASE: "Test SDF Network ; September 2015",
   HORIZON_URL: "https://horizon-testnet.stellar.org",
 }));
 
 import { checkIsPaid, getContractPayments, recordPaymentOnChain } from "@/lib/stellar/contract";
-import { rpc } from "@stellar/stellar-sdk";
+import { nativeToScVal, rpc, SorobanDataBuilder, xdr } from "@stellar/stellar-sdk";
+
+function alreadyPaidDiagnostic() {
+  return new xdr.DiagnosticEvent({
+    inSuccessfulContractCall: false,
+    event: new xdr.ContractEvent({
+      ext: new xdr.ExtensionPoint(0),
+      contractId: null,
+      type: xdr.ContractEventType.diagnostic(),
+      body: new xdr.ContractEventBody(0, new xdr.ContractEventV0({
+        topics: [
+          nativeToScVal("error", { type: "symbol" }),
+          xdr.ScVal.scvError(xdr.ScError.sceContract(2)),
+        ],
+        data: xdr.ScVal.scvVoid(),
+      })),
+    }),
+  });
+}
 
 describe("contract client error handling and unfunded simulation (#211)", () => {
   const DEBTOR = "GDQNY3PBOJOKYZSRMK2S7LHHGWZIUISD4QORETLMXEWXBI7KFZZMKTL3";
-  const CREDITOR = "GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUAAY";
+  const CREDITOR = "GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H";
   const UNFUNDED_CALLER = "GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H";
 
   const originalFetch = global.fetch;
 
   beforeEach(() => {
     jest.clearAllMocks();
-    global.fetch = jest.fn();
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ sequence: "12345" }),
+    });
+    simulateTransactionMock.mockResolvedValue({
+      _parsed: true,
+      transactionData: new SorobanDataBuilder(),
+      minResourceFee: "100",
+      result: { auth: [], retval: xdr.ScVal.scvVoid() },
+    });
   });
 
   afterAll(() => {
@@ -46,8 +74,9 @@ describe("contract client error handling and unfunded simulation (#211)", () => 
 
   describe("unfunded simulation reads", () => {
     it("checkIsPaid simulates read without calling Horizon loadAccount", async () => {
-      simulateTransactionMock.mockResolvedValue({
-        result: { retval: { switch: () => ({ name: "scvBool" }), value: () => true } },
+      simulateTransactionMock.mockResolvedValueOnce({
+        transactionData: new SorobanDataBuilder(),
+        result: { retval: xdr.ScVal.scvBool(true) },
       });
 
       const result = await checkIsPaid(UNFUNDED_CALLER, "exp-123", DEBTOR);
@@ -59,13 +88,9 @@ describe("contract client error handling and unfunded simulation (#211)", () => 
     });
 
     it("getContractPayments simulates read without calling Horizon loadAccount", async () => {
-      simulateTransactionMock.mockResolvedValue({
-        result: {
-          retval: {
-            switch: () => ({ name: "scvMap" }),
-            value: () => [],
-          },
-        },
+      simulateTransactionMock.mockResolvedValueOnce({
+        transactionData: new SorobanDataBuilder(),
+        result: { retval: nativeToScVal({ payments: [] }) },
       });
 
       const result = await getContractPayments(UNFUNDED_CALLER, "trip-123");
@@ -78,17 +103,26 @@ describe("contract client error handling and unfunded simulation (#211)", () => 
   });
 
   describe("recordPaymentOnChain send status handling", () => {
-    beforeEach(() => {
-      (global.fetch as jest.Mock).mockResolvedValue({
-        ok: true,
-        json: async () => ({ sequence: "12345" }),
+    it("decodes a contract diagnostic when the network rejects submission", async () => {
+      sendTransactionMock.mockResolvedValue({
+        status: "ERROR",
+        diagnosticEvents: [alreadyPaidDiagnostic()],
       });
-      simulateTransactionMock.mockResolvedValue({
-        status: "SUCCESS",
-        results: [{ auth: [] }],
-        transactionData: { build: () => ({}) },
-        minResourceFee: "100",
+
+      const result = await recordPaymentOnChain({
+        debtorPublicKey: DEBTOR,
+        tripId: "trip-1",
+        expenseId: "exp-1",
+        creditorPublicKey: CREDITOR,
+        amountXlm: "10",
+        txHash: "a".repeat(64),
       });
+
+      expect(result).toEqual({
+        success: false,
+        error: "This expense was already settled on-chain. No double payment needed.",
+      });
+      expect(getTransactionMock).not.toHaveBeenCalled();
     });
 
     it("rejects immediately with user-friendly error when sendResult is TRY_AGAIN_LATER", async () => {
@@ -133,20 +167,15 @@ describe("contract client error handling and unfunded simulation (#211)", () => 
 
   describe("recordPaymentOnChain poll failure error decoding", () => {
     beforeEach(() => {
-      (global.fetch as jest.Mock).mockResolvedValue({
-        ok: true,
-        json: async () => ({ sequence: "12345" }),
-      });
-      simulateTransactionMock.mockResolvedValue({
-        status: "SUCCESS",
-        results: [{ auth: [] }],
-        transactionData: { build: () => ({}) },
-        minResourceFee: "100",
-      });
+      jest.useFakeTimers();
       sendTransactionMock.mockResolvedValue({
         status: "PENDING",
         hash: "tx-hash-123",
       });
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
     });
 
     it("decodes resultXdr to base64 instead of [object Object] when transaction fails on-chain", async () => {
@@ -159,7 +188,7 @@ describe("contract client error handling and unfunded simulation (#211)", () => 
         resultXdr: mockResultXdr,
       });
 
-      const result = await recordPaymentOnChain({
+      const pendingResult = recordPaymentOnChain({
         debtorPublicKey: DEBTOR,
         tripId: "trip-1",
         expenseId: "exp-1",
@@ -167,20 +196,25 @@ describe("contract client error handling and unfunded simulation (#211)", () => 
         amountXlm: "10",
         txHash: "a".repeat(64),
       });
+      await jest.advanceTimersByTimeAsync(2500);
+      const result = await pendingResult;
 
       expect(result.success).toBe(false);
-      expect(result.error).not.toContain("[object Object]");
-      expect(result.error).toContain("BASE64_RESULT_XDR");
+      expect(mockResultXdr.toXDR).toHaveBeenCalledWith("base64");
+      expect(result.error).toBe("Contract error: BASE64_RESULT_XDR");
     });
 
-    it("decodes contract error from diagnostic events when transaction fails on-chain", async () => {
+    it.each<[string, () => string]>([
+      ["raw XDR", () => alreadyPaidDiagnostic().toXDR("base64")],
+      ["formatted text", () => "HostError: Error(Contract, #2)"],
+    ])("decodes a %s diagnostic when transaction fails on-chain", async (_format, diagnostic) => {
       getTransactionMock.mockResolvedValue({
         status: rpc.Api.GetTransactionStatus.FAILED,
         resultXdr: { toXDR: () => "BASE64_RESULT_XDR" },
-        diagnosticEventsXdr: ["HostError: Error(Contract, #2)"],
+        diagnosticEventsXdr: ["invalid XDR", diagnostic()],
       });
 
-      const result = await recordPaymentOnChain({
+      const pendingResult = recordPaymentOnChain({
         debtorPublicKey: DEBTOR,
         tripId: "trip-1",
         expenseId: "exp-1",
@@ -188,6 +222,8 @@ describe("contract client error handling and unfunded simulation (#211)", () => 
         amountXlm: "10",
         txHash: "a".repeat(64),
       });
+      await jest.advanceTimersByTimeAsync(2500);
+      const result = await pendingResult;
 
       expect(result.success).toBe(false);
       expect(result.error).toBe("This expense was already settled on-chain. No double payment needed.");
