@@ -1,12 +1,12 @@
 "use client";
 
-import React, { useCallback, useContext, useState } from "react";
+import React, { useCallback, useState } from "react";
 import { Plus, Trash2, UserPlus } from "lucide-react";
 import type { Member } from "@/types/expense";
 import type { TripFormData } from "@/types/trip";
 import { Input } from "@/components/ui/Input";
 import { cn } from "@/lib/utils";
-import { AuthContext } from "@/context/AuthContext";
+import { useAuth } from "@/context/AuthContext";
 
 interface TripFormProps {
   onSubmit: (data: TripFormData) => void;
@@ -42,8 +42,7 @@ export function TripForm({ onSubmit, onCancel, initialData, currentUserPublicKey
   });
   const [errors, setErrors] = useState<Record<string, string>>({});
 
-  const authContext = useContext(AuthContext);
-  const resolveUserProfile = authContext?.resolveUserProfile;
+  const { resolveUserProfile } = useAuth();
   const [resolvedProfiles, setResolvedProfiles] = useState<Record<string, string>>({});
 
   const updateMember = (id: string, field: keyof Member, value: string) => {
@@ -56,7 +55,7 @@ export function TripForm({ onSubmit, onCancel, initialData, currentUserPublicKey
     async (id: string, address: string) => {
       updateMember(id, "walletAddress", address);
       const trimmed = address.trim();
-      if (!resolveUserProfile || !/^G[A-Z2-7]{55}$/.test(trimmed)) return;
+      if (!/^G[A-Z2-7]{55}$/.test(trimmed)) return;
       try {
         const verifiedName = await resolveUserProfile(trimmed);
         if (verifiedName) {

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useContext, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { Plus, Trash2, Zap, Users, ChevronDown } from "lucide-react";
 import { Input, Textarea } from "@/components/ui/Input";
@@ -18,7 +18,7 @@ import {
 } from "@/lib/split/calculator";
 import { useExpense } from "@/hooks/useExpense";
 import { useToast } from "@/components/ui/Toast";
-import { AuthContext } from "@/context/AuthContext";
+import { useAuth } from "@/context/AuthContext";
 import type { Expense, ExpenseFormData, Member, SplitMode } from "@/types/expense";
 
 const MAX_MEMBERS = 50;
@@ -67,8 +67,7 @@ export function ExpenseForm({
   const [submitting, setSubmitting] = useState(false);
   const [errors, setErrors] = useState<Record<string, string>>({});
 
-  const authContext = useContext(AuthContext);
-  const resolveUserProfile = authContext?.resolveUserProfile;
+  const { resolveUserProfile } = useAuth();
   const [resolvedProfiles, setResolvedProfiles] = useState<Record<string, string>>({});
 
   // Show preview once there's a valid amount + 2 named members; addresses are only needed on submit
@@ -115,7 +114,7 @@ export function ExpenseForm({
     async (id: string, address: string) => {
       updateMember(id, { walletAddress: address });
       const trimmed = address.trim();
-      if (!resolveUserProfile || !isValidStellarAddress(trimmed)) return;
+      if (!isValidStellarAddress(trimmed)) return;
       try {
         const verifiedName = await resolveUserProfile(trimmed);
         if (verifiedName) {
