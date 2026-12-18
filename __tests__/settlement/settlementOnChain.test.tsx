@@ -159,6 +159,8 @@ describe("Settle-up records one settlement per net transfer (Issues #203, #209)"
   const mockedUseWallet = jest.requireMock("@/hooks/useWallet").useWallet;
   const mockedUseToast = jest.requireMock("@/components/ui/Toast").useToast;
 
+  const originalFetch = global.fetch;
+
   const mockRefreshNetwork = jest.fn(async () => "TESTNET");
   const connectAs = (publicKey: string) =>
     mockedUseWallet.mockReturnValue({
@@ -171,6 +173,11 @@ describe("Settle-up records one settlement per net transfer (Issues #203, #209)"
   beforeEach(() => {
     jest.clearAllMocks();
     window.localStorage.clear();
+    (global as unknown as { fetch: jest.Mock }).fetch = jest.fn(async () => ({
+      status: 404,
+      ok: false,
+      json: async () => ({}),
+    }));
     connectAs(SENDER_WALLET);
 
     mockedUseToast.mockReturnValue({
@@ -194,6 +201,10 @@ describe("Settle-up records one settlement per net transfer (Issues #203, #209)"
     jest.mocked(recordTripSettlement).mockImplementation(async (_wallet, params) =>
       settlementFrom(params),
     );
+  });
+
+  afterAll(() => {
+    global.fetch = originalFetch;
   });
 
   it("records the net transfer as a settlement row and one on-chain receipt for the exact amount", async () => {
