@@ -257,6 +257,59 @@ export type Database = {
           }
         ];
       };
+      pending_settlements: {
+        Row: {
+          trip_id: string;
+          from_member_id: string;
+          to_member_id: string;
+          from_wallet: string;
+          to_wallet: string;
+          amount: string;
+          tx_hash: string;
+          status: "signed" | "submitted";
+          ledger: number | null;
+          valid_until: string | null;
+          created_at: string;
+          updated_at: string;
+        };
+        Insert: {
+          trip_id: string;
+          from_member_id: string;
+          to_member_id: string;
+          from_wallet?: string;
+          to_wallet: string;
+          amount: string;
+          tx_hash: string;
+          status?: "signed" | "submitted";
+          ledger?: number | null;
+          valid_until?: string | null;
+          created_at?: string;
+          updated_at?: string;
+        };
+        Update: {
+          trip_id?: string;
+          from_member_id?: string;
+          to_member_id?: string;
+          from_wallet?: string;
+          to_wallet?: string;
+          amount?: string;
+          tx_hash?: string;
+          status?: "signed" | "submitted";
+          ledger?: number | null;
+          valid_until?: string | null;
+          created_at?: string;
+          updated_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "pending_settlements_trip_id_fkey";
+            columns: ["trip_id"];
+            isOneToOne: false;
+            referencedRelation: "trips";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
       trip_settlements: {
         Row: {
           id: string;
