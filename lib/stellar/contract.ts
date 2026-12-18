@@ -29,9 +29,10 @@ const MAX_POLL_ATTEMPTS = 20;
 const POLL_INTERVAL_MS = 2500;
 const PAYMENT_EXPENSE_PAGE_SIZE = 50;
 const MAX_PAYMENT_PAGES = 1000;
+const CONTRACT_ERROR_PATTERN = /Error\(Contract,\s*#(\d+)\)/;
 
 export function decodeContractError(raw: string): string {
-  const match = raw.match(/Error\(Contract,\s*#(\d+)\)/);
+  const match = raw.match(CONTRACT_ERROR_PATTERN);
   if (match) {
     const code = Number(match[1]);
 
@@ -69,6 +70,47 @@ export function decodeContractError(raw: string): string {
     }
   }
   return raw;
+}
+
+function extractDiagnosticError(events: unknown[] = []): string | undefined {
+  for (const entry of events) {
+    if (typeof entry === "string" && CONTRACT_ERROR_PATTERN.test(entry)) {
+      return entry;
+    }
+
+    let diagnosticEvent: xdr.DiagnosticEvent;
+    if (entry instanceof xdr.DiagnosticEvent) {
+      diagnosticEvent = entry;
+    } else if (typeof entry === "string") {
+      try {
+        diagnosticEvent = xdr.DiagnosticEvent.fromXDR(entry, "base64");
+      } catch {
+        continue;
+      }
+    } else {
+      continue;
+    }
+
+    const event = diagnosticEvent.event();
+    if (event.type().name !== "diagnostic") continue;
+
+    const body = event.body().v0();
+    for (const value of [...body.topics(), body.data()]) {
+      if (value.switch().name !== "scvError") continue;
+      const error = value.error();
+      if (error.switch().name === "sceContract") {
+        return `Error(Contract, #${error.contractCode()})`;
+      }
+    }
+  }
+}
+
+function toBase64Xdr(value: unknown): string | undefined {
+  if (typeof value === "string") return value;
+  if (value && typeof value === "object" && "toXDR" in value && typeof value.toXDR === "function") {
+    const encoded = value.toXDR("base64");
+    return typeof encoded === "string" ? encoded : undefined;
+  }
 }
 
 async function loadAccount(publicKey: string): Promise<Account> {
