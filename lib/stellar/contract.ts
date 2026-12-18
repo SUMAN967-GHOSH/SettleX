@@ -31,6 +31,30 @@ const PAYMENT_EXPENSE_PAGE_SIZE = 50;
 const MAX_PAYMENT_PAGES = 1000;
 const CONTRACT_ERROR_PATTERN = /Error\(Contract,\s*#(\d+)\)/;
 
+/** Encodes a 64-character hex Stellar transaction hash into 32 raw bytes (`BytesN<32>`). */
+export function txHashToBytes(txHash: string): Uint8Array {
+  const normalized = txHash.trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(normalized)) {
+    throw new Error("Transaction hash must be a 64-character hexadecimal string.");
+  }
+  const bytes = new Uint8Array(32);
+  for (let i = 0; i < 32; i += 1) {
+    bytes[i] = parseInt(normalized.slice(i * 2, i * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+/** Decodes a contract `BytesN<32>` (or legacy string) `tx_hash` field into lowercase hex. */
+export function decodeTxHash(raw: unknown): string {
+  if (typeof raw === "string") {
+    return raw.trim().toLowerCase();
+  }
+  if (raw instanceof Uint8Array || Array.isArray(raw)) {
+    return Array.from(raw, (byte) => Number(byte).toString(16).padStart(2, "0")).join("");
+  }
+  return "";
+}
+
 export function decodeContractError(raw: string): string {
   const match = raw.match(CONTRACT_ERROR_PATTERN);
   if (match) {
@@ -214,7 +238,7 @@ export async function recordPaymentOnChain(
       new Address(creditorPublicKey).toScVal(),
       new Address(debtorPublicKey).toScVal(),
       nativeToScVal(amountStroops, { type: "i128" }),
-      nativeToScVal(txHash, { type: "string" }),
+      nativeToScVal(txHashToBytes(txHash), { type: "bytes" }),
     ];
 
     const tx = new TransactionBuilder(account, {
@@ -335,7 +359,7 @@ export async function getContractPayments(
       payer: string;
       member: string;
       amount: bigint;
-      tx_hash: string;
+      tx_hash: Uint8Array | number[] | string;
       timestamp: bigint;
       attested?: boolean;
       voided?: boolean;
@@ -400,7 +424,7 @@ export async function getContractPayments(
       payer: r.payer, // creditor
       member: r.member, // debtor
       amountStroops: r.amount,
-      txHash: r.tx_hash,
+      txHash: decodeTxHash(r.tx_hash),
       timestamp: Number(r.timestamp),
       // Older contract builds omit these flags; default to unverified and not voided.
       attested: r.attested === true,

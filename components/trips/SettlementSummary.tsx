@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { AlertCircle, ArrowRight, Scale, CheckCircle2, Database, History } from "lucide-react";
 import type { Expense } from "@/types/expense";
@@ -32,12 +32,17 @@ import { userFacingMessage } from "@/lib/errors/userMessage";
 import { sameWallet } from "@/lib/payments/shareOwnership";
 import { checkTransactionOnHorizon } from "@/lib/payments/pendingPayments";
 import {
+  fetchPendingSettlementRemote,
+  findRecentSettlementTransfer,
   getPendingSettlement,
+  isPendingSettlementPastValidity,
   isSettlementAlreadyRecorded,
   recordTripSettlement,
   removePendingSettlement,
   savePendingSettlement,
+  savePendingSettlementLocal,
   settlementContractExpenseId,
+  syncPendingSettlementRemote,
   type PendingSettlement,
 } from "@/lib/settlement/tripSettlements";
 
@@ -51,6 +56,8 @@ interface SettlementSummaryProps {
    * ever reach "All settled up" through net transfers.
    */
   settlements?: TripSettlement[];
+  /** Disables settlement payments while settlements are still loading or failed to load. */
+  disablePay?: boolean;
   /** Called with a settlement this client just recorded. */
   onSettlementRecorded?: (settlement: TripSettlement) => void;
   /** Called when a settlement was recorded elsewhere and should be re-fetched. */
@@ -124,7 +131,9 @@ function NetPaymentRow({
   payment,
   index,
   tripId,
+  recordedTxHashes,
   unverifiedClaimCount,
+  disablePay = false,
   onSettlementRecorded,
   onSettlementsStale,
   onReceiptFailed,
@@ -132,7 +141,9 @@ function NetPaymentRow({
   payment: NetPayment;
   index: number;
   tripId: string;
+  recordedTxHashes: string[];
   unverifiedClaimCount?: number;
+  disablePay?: boolean;
   onSettlementRecorded?: (settlement: TripSettlement) => void;
   onSettlementsStale?: () => void;
   onReceiptFailed: (record: PendingOnChainRecord, message: string) => void;
@@ -147,12 +158,10 @@ function NetPaymentRow({
   const [paymentState, setPaymentState] = useState<PaymentState>({ status: "idle" });
   // Transfer moved on Stellar, settlement row not saved yet
   const [pending, setPending] = useState<PendingSettlement | null>(null);
+  const pendingCheckRef = useRef<Promise<PendingSettlement | null> | null>(null);
 
-  // Pick up any unfinished transfer from an earlier visit so we don't pay twice
-  useEffect(() => {
-    if (!publicKey || !sameWallet(publicKey, payment.fromWallet)) return;
-    const stored = getPendingSettlement(publicKey, tripId, payment.fromId, payment.toId);
-    if (!stored) return;
+  const applyPending = useCallback((stored: PendingSettlement) => {
+    savePendingSettlementLocal(stored);
     setPending(stored);
     setPaymentState(
       stored.status === "submitted"
@@ -169,7 +178,78 @@ function NetPaymentRow({
             message: "A previous settlement transfer may still be confirming. Check before paying again.",
           },
     );
-  }, [publicKey, tripId, payment.fromId, payment.toId, payment.fromWallet]);
+  }, []);
+
+  const findRemoteOrHorizonPending = useCallback(async (): Promise<PendingSettlement | null> => {
+    if (!publicKey || !sameWallet(publicKey, payment.fromWallet)) return null;
+
+    const remote = await fetchPendingSettlementRemote(
+      publicKey,
+      tripId,
+      payment.fromId,
+      payment.toId,
+    );
+    if (remote) return remote;
+
+    if (!payment.toWallet) return null;
+    const onHorizon = await findRecentSettlementTransfer({
+      tripId,
+      fromWallet: publicKey,
+      toWallet: payment.toWallet,
+      fromMemberId: payment.fromId,
+      toMemberId: payment.toId,
+      amount: payment.amount,
+      recordedTxHashes,
+    });
+    if (onHorizon) {
+      void syncPendingSettlementRemote(onHorizon);
+    }
+    return onHorizon;
+  }, [
+    publicKey,
+    tripId,
+    payment.fromId,
+    payment.toId,
+    payment.fromWallet,
+    payment.toWallet,
+    payment.amount,
+    recordedTxHashes,
+  ]);
+
+  // Pick up any unfinished transfer from localStorage, the DB mirror, or Horizon
+  // so opening the trip on a second device never shows an unrecorded transfer as payable.
+  useEffect(() => {
+    if (!publicKey || !sameWallet(publicKey, payment.fromWallet)) return;
+    let cancelled = false;
+
+    const stored = getPendingSettlement(publicKey, tripId, payment.fromId, payment.toId);
+    if (stored) {
+      applyPending(stored);
+      return;
+    }
+
+    const check = findRemoteOrHorizonPending();
+    pendingCheckRef.current = check;
+    void check
+      .then((found) => {
+        if (!cancelled && found) applyPending(found);
+      })
+      .finally(() => {
+        if (pendingCheckRef.current === check) pendingCheckRef.current = null;
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    publicKey,
+    tripId,
+    payment.fromId,
+    payment.toId,
+    payment.fromWallet,
+    applyPending,
+    findRemoteOrHorizonPending,
+  ]);
 
   const isLoading =
     paymentState.status === "building" ||
@@ -185,6 +265,7 @@ function NetPaymentRow({
 
   // Only the debtor can send this (Issue #208)
   const canPay =
+    !disablePay &&
     Boolean(publicKey) &&
     Boolean(payment.toWallet) &&
     isNetworkCompatible &&
@@ -260,11 +341,26 @@ function NetPaymentRow({
   };
 
   const handlePay = async () => {
-    if (!publicKey || !payment.toWallet) return;
+    if (disablePay || !publicKey || !payment.toWallet) return;
     if (!sameWallet(publicKey, payment.fromWallet)) {
       toastError("Payment blocked", `Only ${payment.from} can send this settlement, from their own wallet.`);
       return;
     }
+
+    const existingPending =
+      getPendingSettlement(publicKey, tripId, payment.fromId, payment.toId) ??
+      (pendingCheckRef.current
+        ? await pendingCheckRef.current
+        : await findRemoteOrHorizonPending());
+    if (existingPending) {
+      applyPending(existingPending);
+      toastInfo(
+        "Settlement already sent",
+        "A previous settlement transfer is already in progress or waiting to be recorded. Retry recording instead of paying again.",
+      );
+      return;
+    }
+
     const liveNetwork = await refreshNetwork();
     if (liveNetwork !== expectedNetwork) {
       toastError(
@@ -301,9 +397,11 @@ function NetPaymentRow({
         txHash: signed.hash,
         status: "signed",
         ledger: null,
+        validUntil: signed.validUntil,
         createdAt: new Date().toISOString(),
       };
-      savePendingSettlement(signedEntry);
+      savePendingSettlementLocal(signedEntry);
+      await syncPendingSettlementRemote(signedEntry);
 
       setPaymentState({ status: "submitting" });
       let result: { hash: string; ledger: number };
@@ -362,6 +460,15 @@ function NetPaymentRow({
       setPaymentState({
         status: "error",
         message: "The earlier transfer failed on the Stellar network, so no XLM moved. You can pay again.",
+      });
+      return;
+    }
+    if (horizon.state === "not_found" && isPendingSettlementPastValidity(pending)) {
+      removePendingSettlement(pending.fromWallet, pending.tripId, pending.fromMemberId, pending.toMemberId, hash);
+      setPending(null);
+      setPaymentState({
+        status: "error",
+        message: "The earlier transfer expired without being sent, so no XLM moved. You can pay again.",
       });
       return;
     }
@@ -549,6 +656,7 @@ export function SettlementSummary({
   expenses,
   onChainEvents = [],
   settlements = [],
+  disablePay = false,
   onSettlementRecorded,
   onSettlementsStale,
 }: SettlementSummaryProps) {
@@ -563,6 +671,10 @@ export function SettlementSummary({
   const netPayments      = useMemo(
     () => computeNetPayments(rawDebts, settlements),
     [rawDebts, settlements],
+  );
+  const recordedTxHashes = useMemo(
+    () => settlements.map((s) => s.txHash.toLowerCase()),
+    [settlements],
   );
 
   const [receipts, setReceipts] = useState<Array<{ record: PendingOnChainRecord; message: string }>>([]);
@@ -622,6 +734,7 @@ export function SettlementSummary({
           payment={p}
           index={i}
           tripId={trip.id}
+          recordedTxHashes={recordedTxHashes}
           onSettlementRecorded={onSettlementRecorded}
           onSettlementsStale={onSettlementsStale}
           onReceiptFailed={addReceipt}
