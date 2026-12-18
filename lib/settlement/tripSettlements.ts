@@ -12,6 +12,7 @@
  */
 
 import { getAuthenticatedClient, requireAuthenticatedClient } from "@/lib/supabase/session";
+import { userFacingMessage } from "@/lib/errors/userMessage";
 import { logWarn } from "@/lib/observability/logger";
 import { supabaseErrorFields } from "@/lib/observability/supabaseError";
 import type { Database } from "@/types/supabase";
@@ -49,18 +50,27 @@ export function isSettlementAlreadyRecorded(err: unknown): boolean {
   return /settlement already recorded/i.test(message);
 }
 
-/** All settlements of a trip, oldest first. Never throws; [] on failure. */
+export type FetchTripSettlementsResult =
+  | { ok: true; settlements: TripSettlement[] }
+  | { ok: false; error: string };
+
+/** All settlements of a trip, oldest first. Never throws; returns `{ ok: false, error }` on failure. */
 export async function fetchTripSettlements(
   walletAddress: string,
   tripId: string,
-): Promise<TripSettlement[]> {
+): Promise<FetchTripSettlementsResult> {
   let client;
   try {
     client = await getAuthenticatedClient(walletAddress, { interactive: false });
-  } catch {
-    return [];
+  } catch (err) {
+    logWarn("settlement.fetch_failed", {
+      fields: { tripId, ...supabaseErrorFields(err) },
+    });
+    return { ok: false, error: userFacingMessage(err).message };
   }
-  if (!client) return [];
+  if (!client) {
+    return { ok: false, error: "Sign in with your wallet to load trip settlements." };
+  }
   try {
     const { data, error } = await client
       .from("trip_settlements")
@@ -68,12 +78,15 @@ export async function fetchTripSettlements(
       .eq("trip_id", tripId)
       .order("created_at", { ascending: true });
     if (error) throw error;
-    return (data ?? []).map((row) => rowToSettlement(row as SettlementRow));
+    return {
+      ok: true,
+      settlements: (data ?? []).map((row) => rowToSettlement(row as SettlementRow)),
+    };
   } catch (err) {
     logWarn("settlement.fetch_failed", {
       fields: { tripId, ...supabaseErrorFields(err) },
     });
-    return [];
+    return { ok: false, error: userFacingMessage(err).message };
   }
 }
 
