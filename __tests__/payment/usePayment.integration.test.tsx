@@ -390,6 +390,130 @@ describe("usePayment integration flow", () => {
     expect(window.localStorage.getItem(PENDING_KEY)).toBeNull();
   });
 
+  // ─── Issue #344: fast double-click guard and early-return ref cleanup ─────
+
+  it("runs only one transaction when payShare is called twice in the same tick", async () => {
+    let releaseReconcile!: () => void;
+    mockReconcile.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseReconcile = resolve;
+        }),
+    );
+
+    const { result } = renderHook(() => usePayment({ expenseId: "exp-double-click" }));
+
+    await act(async () => {
+      const first = result.current.payShare({
+        share,
+        expenseTitle: "Dinner",
+        payerWalletAddress: CREDITOR,
+        tripId: "trip-1",
+      });
+      const second = result.current.payShare({
+        share,
+        expenseTitle: "Dinner",
+        payerWalletAddress: CREDITOR,
+        tripId: "trip-1",
+      });
+      releaseReconcile();
+      await Promise.all([first, second]);
+    });
+
+    expect(mockReconcile).toHaveBeenCalledTimes(1);
+    expect(buildPaymentTransaction).toHaveBeenCalledTimes(1);
+    expect(signXDR).toHaveBeenCalledTimes(1);
+    expect(submitSignedTransaction).toHaveBeenCalledTimes(1);
+    expect(result.current.paymentState.status).toBe("success");
+  });
+
+  it("releases the in-flight guard on every early return", async () => {
+    // 1. Wallet not connected
+    mockedUseWallet.mockReturnValue({
+      publicKey: null,
+      refreshBalance: mockRefreshBalance,
+      refreshNetwork: mockRefreshNetwork,
+      reconcile: mockReconcile,
+      isNetworkCompatible: true,
+      networkStatus: "matched",
+      expectedNetwork: "TESTNET",
+    });
+    const { result, rerender } = renderHook(() => usePayment({ expenseId: "exp-early-returns" }));
+
+    await payStandalone(result);
+    expect(buildPaymentTransaction).not.toHaveBeenCalled();
+
+    mockedUseWallet.mockReturnValue({
+      publicKey: DEBTOR,
+      refreshBalance: mockRefreshBalance,
+      refreshNetwork: mockRefreshNetwork,
+      reconcile: mockReconcile,
+      isNetworkCompatible: true,
+      networkStatus: "matched",
+      expectedNetwork: "TESTNET",
+    });
+    rerender();
+
+    // 2. Share ownership denial
+    await act(async () => {
+      await result.current.payShare({
+        share: { ...share, walletAddress: OTHER },
+        expenseTitle: "Dinner",
+        payerWalletAddress: CREDITOR,
+      });
+    });
+    expect(buildPaymentTransaction).not.toHaveBeenCalled();
+
+    // 3. Share already paid
+    await act(async () => {
+      await result.current.payShare({
+        share: { ...share, paid: true },
+        expenseTitle: "Dinner",
+        payerWalletAddress: CREDITOR,
+      });
+    });
+    expect(buildPaymentTransaction).not.toHaveBeenCalled();
+
+    // 4. Local pending payment already exists
+    window.localStorage.setItem(
+      PENDING_KEY,
+      JSON.stringify({
+        "exp-early-returns:member-1": {
+          expenseId: "exp-early-returns",
+          memberId: "member-1",
+          txHash: SIGNED_HASH,
+          payerWallet: DEBTOR,
+          destinationWallet: CREDITOR,
+          amount: "1.5000000",
+          tripId: null,
+          status: "signed",
+          ledger: null,
+          validUntil: new Date(Date.now() + 120_000).toISOString(),
+          onChainRecorded: false,
+          createdAt: new Date().toISOString(),
+        },
+      }),
+    );
+    await payStandalone(result);
+    expect(buildPaymentTransaction).not.toHaveBeenCalled();
+    window.localStorage.clear();
+
+    // 5. Network mismatch
+    mockRefreshNetwork.mockResolvedValueOnce("PUBLIC");
+    await payStandalone(result);
+    expect(buildPaymentTransaction).not.toHaveBeenCalled();
+
+    // 6. Already settled on-chain
+    jest.mocked(checkIsPaid).mockResolvedValueOnce({ paid: true, success: true });
+    await payStandalone(result);
+    expect(buildPaymentTransaction).not.toHaveBeenCalled();
+
+    // Subsequent valid call must succeed because every early return released the guard
+    await payStandalone(result);
+    expect(buildPaymentTransaction).toHaveBeenCalledTimes(1);
+    expect(result.current.paymentState.status).toBe("success");
+  });
+
   describe("after a reload", () => {
     const seed = (overrides: Record<string, unknown> = {}) => {
       window.localStorage.setItem(PENDING_KEY, JSON.stringify({
