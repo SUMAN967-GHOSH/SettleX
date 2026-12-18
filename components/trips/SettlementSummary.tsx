@@ -56,6 +56,8 @@ interface SettlementSummaryProps {
    * ever reach "All settled up" through net transfers.
    */
   settlements?: TripSettlement[];
+  /** Disables settlement payments while settlements are still loading or failed to load. */
+  disablePay?: boolean;
   /** Called with a settlement this client just recorded. */
   onSettlementRecorded?: (settlement: TripSettlement) => void;
   /** Called when a settlement was recorded elsewhere and should be re-fetched. */
@@ -131,6 +133,7 @@ function NetPaymentRow({
   tripId,
   recordedTxHashes,
   unverifiedClaimCount,
+  disablePay = false,
   onSettlementRecorded,
   onSettlementsStale,
   onReceiptFailed,
@@ -140,6 +143,7 @@ function NetPaymentRow({
   tripId: string;
   recordedTxHashes: string[];
   unverifiedClaimCount?: number;
+  disablePay?: boolean;
   onSettlementRecorded?: (settlement: TripSettlement) => void;
   onSettlementsStale?: () => void;
   onReceiptFailed: (record: PendingOnChainRecord, message: string) => void;
@@ -261,6 +265,7 @@ function NetPaymentRow({
 
   // Only the debtor can send this (Issue #208)
   const canPay =
+    !disablePay &&
     Boolean(publicKey) &&
     Boolean(payment.toWallet) &&
     isNetworkCompatible &&
@@ -336,7 +341,7 @@ function NetPaymentRow({
   };
 
   const handlePay = async () => {
-    if (!publicKey || !payment.toWallet) return;
+    if (disablePay || !publicKey || !payment.toWallet) return;
     if (!sameWallet(publicKey, payment.fromWallet)) {
       toastError("Payment blocked", `Only ${payment.from} can send this settlement, from their own wallet.`);
       return;
@@ -651,6 +656,7 @@ export function SettlementSummary({
   expenses,
   onChainEvents = [],
   settlements = [],
+  disablePay = false,
   onSettlementRecorded,
   onSettlementsStale,
 }: SettlementSummaryProps) {

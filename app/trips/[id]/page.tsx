@@ -46,12 +46,14 @@ function TripExpenseCard({
   currentUserPublicKey,
   tripId,
   netSettled,
+  disablePay = false,
 }: {
   expense: Expense;
   currentUserPublicKey?: string | null;
   tripId: string;
   /** Unpaid shares of this expense covered by netting, by member id (Issue #203). */
   netSettled: Map<string, NetSettledReason>;
+  disablePay?: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [payingShareId, setPayingShareId] = useState<string | null>(null);
@@ -163,6 +165,7 @@ function TripExpenseCard({
                 payingShareId={payingShareId ?? undefined}
                 pendingShareIds={pendingShareIds}
                 netSettledShares={netSettled}
+                disablePay={disablePay}
                 connectedWalletAddress={currentUserPublicKey}
               />
               {paymentState.status !== "idle" && (
@@ -206,9 +209,12 @@ export default function TripDetailPage() {
   const { events: onChainEvents, error: eventsError } = useContractEvents(trip?.id);
   const {
     settlements,
+    isLoading: settlementsLoading,
+    error: settlementsError,
     addSettlement,
     refresh: refreshSettlements,
   } = useTripSettlements(trip?.id);
+  const settlementsUnavailable = settlementsLoading || Boolean(settlementsError);
 
   // ── Auto-settle trip when ALL linked expenses are paid ─────────────────────
   // Runs whenever any expense changes (e.g. a share gets marked paid).
@@ -383,6 +389,27 @@ export default function TripDetailPage() {
               </div>
             </div>
           )}
+          {settlementsError && (
+            <div
+              role="alert"
+              className="flex items-center justify-between gap-3 mb-4 px-4 py-3 bg-red-50 border border-red-200 rounded-xl"
+            >
+              <div className="min-w-0">
+                <p className="text-sm font-bold text-red-700">Unable to load trip settlements</p>
+                <p className="text-xs text-red-600">
+                  {settlementsError} — Pay is disabled until settlements finish loading.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void refreshSettlements()}
+                disabled={settlementsLoading}
+                className="shrink-0 text-xs font-bold px-3 py-1.5 rounded-lg bg-red-700 text-white hover:bg-red-800 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+              >
+                {settlementsLoading ? "Retrying…" : "Retry"}
+              </button>
+            </div>
+          )}
           {/* Per-member settlement banner — visible to the connected user */}
           {publicKey && myShares.length > 0 && (
             <div
@@ -484,6 +511,7 @@ export default function TripDetailPage() {
                           currentUserPublicKey={publicKey}
                           tripId={trip.id}
                           netSettled={netCoveredFor(expense.id)}
+                          disablePay={settlementsUnavailable}
                         />
                       ))}
                     </AnimatePresence>
@@ -503,6 +531,7 @@ export default function TripDetailPage() {
                   expenses={tripExpenses}
                   onChainEvents={onChainEvents}
                   settlements={settlements}
+                  disablePay={settlementsUnavailable}
                   onSettlementRecorded={addSettlement}
                   onSettlementsStale={() => void refreshSettlements()}
                 />

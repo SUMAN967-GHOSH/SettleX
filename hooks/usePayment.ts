@@ -371,230 +371,232 @@ export function usePayment({ expenseId }: UsePaymentOpts) {
   const payShare = useCallback(
     async ({ share, payerWalletAddress, tripId }: PayShareParams) => {
       if (inFlightRef.current) return;
+      inFlightRef.current = true;
 
-      await reconcile();
-      if (!publicKey) {
-        toastError("Wallet not connected", "Please connect your Stellar wallet first.");
-        return;
-      }
-      // Only the share's owner may pay it (Issue #208). The UI hides Pay for
-      // other rows, but this is the rule that actually holds: a third party's
-      // payment would be recorded against the wrong person and slip past the
-      // on-chain duplicate guard, which is keyed by the share's wallet.
-      const denial = sharePaymentDenial({
-        share,
-        connectedWallet: publicKey,
-        creditorWallet: payerWalletAddress,
-      });
-      if (denial) {
-        toastError("Payment blocked", denial);
-        return;
-      }
-      // From here the sender, the share owner and the debtor are one account.
-      const debtor = publicKey;
-      const creditor = payerWalletAddress;
-      if (share.paid) {
-        toastInfo("Already paid", `${share.name}'s share is already marked as paid.`);
-        return;
-      }
-      // Duplicate guard that works for every expense, with or without a
-      // contract: a transfer for this share may already have moved.
-      if (pendingByMember[share.memberId] || getPendingPayment(publicKey, expenseId, share.memberId)) {
-        toastError(
-          "Payment already sent",
-          "A payment for this share is already in progress or waiting to be recorded. Retry recording instead of paying again.",
-        );
-        return;
-      }
-      if (!(await hasCurrentPaymentNetwork("paying"))) return;
-
-      // Pre-flight: check if already settled on-chain before building the TX.
-      // Keyed by the debtor, the same account record_payment records below.
-      if (CONTRACT_ID) {
-        const alreadyPaid = await checkIsPaid(debtor, expenseId, debtor);
-        if (alreadyPaid.paid) {
+      try {
+        await reconcile();
+        if (!publicKey) {
+          toastError("Wallet not connected", "Please connect your Stellar wallet first.");
+          return;
+        }
+        // Only the share's owner may pay it (Issue #208). The UI hides Pay for
+        // other rows, but this is the rule that actually holds: a third party's
+        // payment would be recorded against the wrong person and slip past the
+        // on-chain duplicate guard, which is keyed by the share's wallet.
+        const denial = sharePaymentDenial({
+          share,
+          connectedWallet: publicKey,
+          creditorWallet: payerWalletAddress,
+        });
+        if (denial) {
+          toastError("Payment blocked", denial);
+          return;
+        }
+        // From here the sender, the share owner and the debtor are one account.
+        const debtor = publicKey;
+        const creditor = payerWalletAddress;
+        if (share.paid) {
+          toastInfo("Already paid", `${share.name}'s share is already marked as paid.`);
+          return;
+        }
+        // Duplicate guard that works for every expense, with or without a
+        // contract: a transfer for this share may already have moved.
+        if (pendingByMember[share.memberId] || getPendingPayment(publicKey, expenseId, share.memberId)) {
           toastError(
-            "Already settled on-chain",
-            "This payment was already recorded on Stellar. No action needed.",
+            "Payment already sent",
+            "A payment for this share is already in progress or waiting to be recorded. Retry recording instead of paying again.",
           );
           return;
         }
-      }
+        if (!(await hasCurrentPaymentNetwork("paying"))) return;
 
-      inFlightRef.current = true;
-      let pending: PendingPayment | null = null;
-
-      try {
-        // ── 1. Build, sign, persist, submit ──────────────────────────────────
-        let result: { hash: string; ledger: number };
-        try {
-          setPaymentState({ status: "building" });
-          const { xdr } = await buildPaymentTransaction({
-            sourcePublicKey:      debtor,
-            destinationPublicKey: creditor,
-            amount:               share.amount,
-            memo:                 shareMemo(expenseId, share.memberId),
-          });
-
-          setPaymentState({ status: "signing" });
-          toastInfo("Waiting for wallet signature…", "Review and confirm the transaction.");
-          const signedXDR = await signXDR(xdr, NETWORK_PASSPHRASE, debtor);
-
-          // The hash is fixed once signed. Persist it before anything can move
-          // money, so a crash or DB failure after submission is recoverable.
-          const signed = inspectSignedTransaction(signedXDR);
-          pending = {
-            expenseId,
-            memberId: share.memberId,
-            txHash: signed.hash,
-            payerWallet: debtor,
-            destinationWallet: creditor,
-            amount: share.amount,
-            tripId: tripId ?? null,
-            status: "signed",
-            ledger: null,
-            validUntil: signed.validUntil,
-            onChainRecorded: false,
-            createdAt: new Date().toISOString(),
-          };
-          await persistPending(pending, true);
-
-          setPaymentState({ status: "submitting" });
-          result = await submitSignedTransaction(signedXDR);
-        } catch (err) {
-          if (pending && isSubmissionIndeterminate(err)) {
-            // The transfer may still land. Keep the entry so Pay stays blocked
-            // until Horizon tells us either way.
-            countMetric("payment.indeterminate");
-            reportError("payment.submission_indeterminate", err, {
-              fields: { expenseId, tripId, txHash: pending.txHash },
-            });
-            setPaymentState({
-              status: "pending_confirmation",
-              hash: pending.txHash,
-              message: userFacingMessage(err).message,
-            });
-            toastInfo(
-              "Payment awaiting confirmation",
-              "Stellar has not confirmed the transfer yet. Don't pay again — check again shortly.",
+        // Pre-flight: check if already settled on-chain before building the TX.
+        // Keyed by the debtor, the same account record_payment records below.
+        if (CONTRACT_ID) {
+          const alreadyPaid = await checkIsPaid(debtor, expenseId, debtor);
+          if (alreadyPaid.paid) {
+            toastError(
+              "Already settled on-chain",
+              "This payment was already recorded on Stellar. No action needed.",
             );
             return;
           }
-          // Definitive failure: the transfer did not happen.
-          if (pending) clearPending(pending);
-          throw err;
         }
 
-        // ── 2. Money has moved. Nothing below may report "failed". ───────────
-        pending = { ...pending!, txHash: result.hash || pending!.txHash, status: "submitted", ledger: result.ledger };
-        await persistPending(pending, false);
+        let pending: PendingPayment | null = null;
 
-        let onChain = false;
-        let onChainError: string | null = null;
-        if (CONTRACT_ID && tripId) {
-          setPaymentState({ status: "recording", step: "simulating" });
-          const contractResult = await recordPaymentOnChain({
-            debtorPublicKey:   debtor,
-            tripId,
-            expenseId,
-            creditorPublicKey: creditor,
-            amountXlm:      share.amount,
-            txHash:         pending.txHash,
-            onStatus:       (step) => setPaymentState({ status: "recording", step }),
-          });
+        try {
+          // ── 1. Build, sign, persist, submit ──────────────────────────────────
+          let result: { hash: string; ledger: number };
+          try {
+            setPaymentState({ status: "building" });
+            const { xdr } = await buildPaymentTransaction({
+              sourcePublicKey:      debtor,
+              destinationPublicKey: creditor,
+              amount:               share.amount,
+              memo:                 shareMemo(expenseId, share.memberId),
+            });
 
-          if (contractResult.success) {
-            onChain = true;
-            pending = { ...pending, onChainRecorded: true };
-            await persistPending(pending, false);
-          } else {
-            onChainError = contractResult.error ?? "On-chain recording failed.";
-            setPendingOnChain({
-              debtorPublicKey: debtor,
+            setPaymentState({ status: "signing" });
+            toastInfo("Waiting for wallet signature…", "Review and confirm the transaction.");
+            const signedXDR = await signXDR(xdr, NETWORK_PASSPHRASE, debtor);
+
+            // The hash is fixed once signed. Persist it before anything can move
+            // money, so a crash or DB failure after submission is recoverable.
+            const signed = inspectSignedTransaction(signedXDR);
+            pending = {
+              expenseId,
+              memberId: share.memberId,
+              txHash: signed.hash,
+              payerWallet: debtor,
+              destinationWallet: creditor,
+              amount: share.amount,
+              tripId: tripId ?? null,
+              status: "signed",
+              ledger: null,
+              validUntil: signed.validUntil,
+              onChainRecorded: false,
+              createdAt: new Date().toISOString(),
+            };
+            await persistPending(pending, true);
+
+            setPaymentState({ status: "submitting" });
+            result = await submitSignedTransaction(signedXDR);
+          } catch (err) {
+            if (pending && isSubmissionIndeterminate(err)) {
+              // The transfer may still land. Keep the entry so Pay stays blocked
+              // until Horizon tells us either way.
+              countMetric("payment.indeterminate");
+              reportError("payment.submission_indeterminate", err, {
+                fields: { expenseId, tripId, txHash: pending.txHash },
+              });
+              setPaymentState({
+                status: "pending_confirmation",
+                hash: pending.txHash,
+                message: userFacingMessage(err).message,
+              });
+              toastInfo(
+                "Payment awaiting confirmation",
+                "Stellar has not confirmed the transfer yet. Don't pay again — check again shortly.",
+              );
+              return;
+            }
+            // Definitive failure: the transfer did not happen.
+            if (pending) clearPending(pending);
+            throw err;
+          }
+
+          // ── 2. Money has moved. Nothing below may report "failed". ───────────
+          pending = { ...pending!, txHash: result.hash || pending!.txHash, status: "submitted", ledger: result.ledger };
+          await persistPending(pending, false);
+
+          let onChain = false;
+          let onChainError: string | null = null;
+          if (CONTRACT_ID && tripId) {
+            setPaymentState({ status: "recording", step: "simulating" });
+            const contractResult = await recordPaymentOnChain({
+              debtorPublicKey:   debtor,
               tripId,
               expenseId,
               creditorPublicKey: creditor,
-              amountXlm: share.amount,
-              txHash: pending.txHash,
-              ledger: result.ledger,
+              amountXlm:      share.amount,
+              txHash:         pending.txHash,
+              onStatus:       (step) => setPaymentState({ status: "recording", step }),
             });
+
+            if (contractResult.success) {
+              onChain = true;
+              pending = { ...pending, onChainRecorded: true };
+              await persistPending(pending, false);
+            } else {
+              onChainError = contractResult.error ?? "On-chain recording failed.";
+              setPendingOnChain({
+                debtorPublicKey: debtor,
+                tripId,
+                expenseId,
+                creditorPublicKey: creditor,
+                amountXlm: share.amount,
+                txHash: pending.txHash,
+                ledger: result.ledger,
+              });
+            }
           }
-        }
 
-        // Sync the database so the app reflects financial reality.
-        const recorded = await recordShare(pending);
-        if (!recorded.ok) {
-          setPaymentState({
-            status: "paid_unrecorded",
-            hash: pending.txHash,
-            ledger: result.ledger,
-            onChain,
-            message: recorded.message,
-          });
-          toastInfo("Payment sent — recording pending", DO_NOT_PAY_AGAIN);
-          scheduleBalanceRefresh();
-          return;
-        }
+          // Sync the database so the app reflects financial reality.
+          const recorded = await recordShare(pending);
+          if (!recorded.ok) {
+            setPaymentState({
+              status: "paid_unrecorded",
+              hash: pending.txHash,
+              ledger: result.ledger,
+              onChain,
+              message: recorded.message,
+            });
+            toastInfo("Payment sent — recording pending", DO_NOT_PAY_AGAIN);
+            scheduleBalanceRefresh();
+            return;
+          }
 
-        clearPending(pending);
+          clearPending(pending);
 
-        if (onChainError) {
-          // Money moved but the contract has no record of it — the divergence
-          // that most needs counting, and the exact number the issue asks for.
-          countMetric("payment.partial_success", { stage: "record" });
-          reportError("payment.onchain_record_failed", onChainError, {
-            fields: { expenseId, tripId, txHash: pending.txHash, ledger: result.ledger },
-          });
-          setPaymentState({
-            status: "partial_success",
-            hash: pending.txHash,
-            ledger: result.ledger,
-            onChain: false,
-            message: onChainError,
-          });
-          toastInfo(
-            "Payment sent, on-chain record pending",
-            "XLM transfer succeeded. Use retry to record it on-chain.",
+          if (onChainError) {
+            // Money moved but the contract has no record of it — the divergence
+            // that most needs counting, and the exact number the issue asks for.
+            countMetric("payment.partial_success", { stage: "record" });
+            reportError("payment.onchain_record_failed", onChainError, {
+              fields: { expenseId, tripId, txHash: pending.txHash, ledger: result.ledger },
+            });
+            setPaymentState({
+              status: "partial_success",
+              hash: pending.txHash,
+              ledger: result.ledger,
+              onChain: false,
+              message: onChainError,
+            });
+            toastInfo(
+              "Payment sent, on-chain record pending",
+              "XLM transfer succeeded. Use retry to record it on-chain.",
+            );
+            scheduleBalanceRefresh();
+            return;
+          }
+
+          // Counted so partial_success has a denominator — a rate, not a raw count.
+          countMetric("payment.success", { onChain });
+          setPaymentState({ status: "success", hash: pending.txHash, ledger: result.ledger, onChain });
+          toastSuccess(
+            `Paid ${formatXLM(share.amount)} XLM to ${share.name}`,
+            onChain
+              ? `TX: ${pending.txHash.slice(0, 12)}… · Recorded on-chain ✓`
+              : `TX: ${pending.txHash.slice(0, 12)}…`,
           );
+
           scheduleBalanceRefresh();
-          return;
+        } catch (err) {
+          // Only reachable before any XLM moved (build, sign or a definitive
+          // submission failure).
+          const message    = err instanceof Error ? err.message : "Payment failed. Please try again.";
+          const isRejected = /reject|denied|cancel/i.test(message.toLowerCase());
+          // Same reason as app/error.tsx: a failure mid-payment can be a raw
+          // PostgREST or RPC error, and this string is rendered straight into the
+          // payment panel. Vetted messages (wallet and contract errors are written
+          // for users) still show; anything internal becomes the generic line.
+          const display    = isRejected
+            ? "Transaction cancelled in wallet."
+            : userFacingMessage(err).message;
+
+          // A user declining in their wallet is normal traffic, not a fault; it is
+          // counted but not reported, so it cannot drown the real failures.
+          if (isRejected) {
+            countMetric("payment.rejected_in_wallet");
+          } else {
+            countMetric("payment.failed");
+            reportError("payment.failed", err, { fields: { expenseId, tripId } });
+          }
+
+          setPaymentState({ status: "error", message: display });
+          toastError("Payment failed", display);
         }
-
-        // Counted so partial_success has a denominator — a rate, not a raw count.
-        countMetric("payment.success", { onChain });
-        setPaymentState({ status: "success", hash: pending.txHash, ledger: result.ledger, onChain });
-        toastSuccess(
-          `Paid ${formatXLM(share.amount)} XLM to ${share.name}`,
-          onChain
-            ? `TX: ${pending.txHash.slice(0, 12)}… · Recorded on-chain ✓`
-            : `TX: ${pending.txHash.slice(0, 12)}…`,
-        );
-
-        scheduleBalanceRefresh();
-      } catch (err) {
-        // Only reachable before any XLM moved (build, sign or a definitive
-        // submission failure).
-        const message    = err instanceof Error ? err.message : "Payment failed. Please try again.";
-        const isRejected = /reject|denied|cancel/i.test(message.toLowerCase());
-        // Same reason as app/error.tsx: a failure mid-payment can be a raw
-        // PostgREST or RPC error, and this string is rendered straight into the
-        // payment panel. Vetted messages (wallet and contract errors are written
-        // for users) still show; anything internal becomes the generic line.
-        const display    = isRejected
-          ? "Transaction cancelled in wallet."
-          : userFacingMessage(err).message;
-
-        // A user declining in their wallet is normal traffic, not a fault; it is
-        // counted but not reported, so it cannot drown the real failures.
-        if (isRejected) {
-          countMetric("payment.rejected_in_wallet");
-        } else {
-          countMetric("payment.failed");
-          reportError("payment.failed", err, { fields: { expenseId, tripId } });
-        }
-
-        setPaymentState({ status: "error", message: display });
-        toastError("Payment failed", display);
       } finally {
         inFlightRef.current = false;
       }
