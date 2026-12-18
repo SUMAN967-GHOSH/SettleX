@@ -1,8 +1,6 @@
 import { ImageResponse } from "next/og";
 
 // On-demand PNG icons for the web manifest (?size=192, ?size=512&mask=1)
-export const contentType = "image/png";
-
 const clampSize = (raw: string | null) => {
   const n = Number(raw);
   if (!Number.isFinite(n)) return 512;
